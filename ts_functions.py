@@ -8,6 +8,8 @@ import pandas as pd
 import pywt
 import matplotlib.pyplot as plt
 from statsmodels.graphics.tsaplots import plot_acf
+from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.holtwinters import SimpleExpSmoothing
 from statsmodels.tsa.seasonal import MSTL
 from statsmodels.tsa.stattools import adfuller, kpss
 
@@ -586,3 +588,88 @@ def run_analysis_pipeline(
         "stationarity": stationarity,
     }
 
+
+def ar_forecaster(train, horizon):
+    ar_model = ARIMA(train, order=(1, 0, 0))
+    ar_result = ar_model.fit()
+    return ar_result.forecast(steps=horizon)
+
+
+def ma_forecaster(train, horizon):
+    ma_model = ARIMA(train, order=(0, 0, 1))
+    ma_result = ma_model.fit()
+    return ma_result.forecast(steps=horizon)
+
+
+def arima_forecaster(train, horizon):
+    arima_model = ARIMA(train, order=(2, 1, 2))
+    arima_result = arima_model.fit(method_kwargs={'maxiter': 500})
+    return arima_result.forecast(steps=horizon)
+
+
+def ses_forecaster(train, horizon):
+    ses_model = SimpleExpSmoothing(train, initialization_method='estimated')
+    ses_result = ses_model.fit(optimized=True)
+    return ses_result.forecast(horizon)
+
+
+def make_features(y, lags=(1, 2, 3, 6, 12, 24), windows=(3, 6, 12)):
+    df = pd.DataFrame({'y': y})
+
+    for lag in lags:
+        df[f'lag_{lag}'] = df['y'].shift(lag)
+
+    for window in windows:
+        df[f'rolling_mean_{window}'] = (
+            df['y'].shift(1).rolling(window).mean()
+        )
+        df[f'rolling_std_{window}'] = (
+            df['y'].shift(1).rolling(window).std()
+        )
+
+    df['month'] = df.index.month
+    df['quarter'] = df.index.quarter
+    df['trend'] = np.arange(len(df))
+
+    return df
+
+
+def recursive_forecast(model, train, test, lags=(1, 2, 3, 6, 12, 24), windows=(3, 6, 12)):
+    history = train.copy()
+    predictions = []
+
+    for date in test.index:
+        extended = pd.concat([
+            history,
+            pd.Series([np.nan], index=[date])
+        ])
+
+        features = make_features(extended, lags, windows)
+        X_next = features.iloc[[-1]].drop(columns='y')
+        pred = model.predict(X_next)[0]
+
+        predictions.append(pred)
+        history.loc[date] = pred
+
+    return pd.Series(predictions, index=test.index)
+
+
+def catboost_forecaster(train, test, lags=(1, 2, 3, 6, 12, 24), windows=(3, 6, 12)):
+    from catboost import CatBoostRegressor
+
+    train_features = make_features(train, lags, windows).dropna()
+    X_train = train_features.drop(columns='y')
+    y_train = train_features['y']
+
+    model = CatBoostRegressor(
+        iterations=1000,
+        depth=5,
+        learning_rate=0.03,
+        loss_function='RMSE',
+        verbose=False,
+        random_seed=42,
+        allow_writing_files=False,
+    )
+
+    model.fit(X_train, y_train)
+    return recursive_forecast(model, train, test, lags, windows)
